@@ -314,7 +314,8 @@ _afx_hash_len () {
 }
 
 _afx_account () {
-  # Short display name for a home dir: ~/.claude-work → work, ~/.codex → default.
+  # Short display name for a home dir: ~/.claude-work → work; each tool's
+  # standard home (~/.claude, ~/.codex, ~/.gemini, ~/.gemini/antigravity-cli) → default.
   local b; b="$(basename "$1")"
   case "$b" in
     .claude|.codex|.gemini|antigravity-cli) echo default ;;
@@ -361,7 +362,7 @@ _afx_resolve_dest_home () {
     done <<<"$known_homes"
     dest_home="$match_home"
     if [ -z "$dest_home" ]; then
-      if [ "$dest_arg" = default ] && [ -d "$HOME/.claude" ]; then
+      if { [ "$dest_arg" = default ] || [ "$dest_arg" = claude ]; } && [ -d "$HOME/.claude" ]; then
         dest_home="$HOME/.claude"
       elif [ -d "$HOME/.claude-$dest_arg" ]; then
         dest_home="$HOME/.claude-$dest_arg"
