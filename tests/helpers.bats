@@ -46,6 +46,11 @@ setup() {
   [ "$output" = "default" ]
 }
 
+@test "_afx_account: antigravity-cli maps to default" {
+  run _afx_account "$HOME/.gemini/antigravity-cli"
+  [ "$output" = "default" ]
+}
+
 @test "_afx_account: .claude-work maps to work" {
   run _afx_account "$HOME/.claude-work"
   [ "$output" = "work" ]

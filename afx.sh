@@ -1,4 +1,4 @@
-# afx — a CLI for coding-agent sessions (Claude Code, Codex, and Gemini CLI), and the
+# afx — a CLI for coding-agent sessions (Claude Code, Codex, Gemini CLI, and Antigravity), and the
 # client for artifax.dev.
 # Source from .bashrc:  source ~/.local/bin/afx.sh
 #
@@ -165,7 +165,9 @@
 # transcript is only ever set for tool "gemini" -- unlike Claude/Codex,
 # Gemini has no formula to derive a session's transcript path from its id
 # and home, so afx-gemini-sessionend stores the exact path afx go needs
-# to resume it (`gemini --session-file <path>`).
+# to resume it (`gemini --session-file <path>`). Antigravity ("agy") rows
+# don't need it: <home>/brain/<sid>/.system_generated/logs/transcript_full.jsonl
+# is a pure function of home and id, and `agy --conversation <sid>` resumes.
 # date/reason/summary are auto-tracked by the hooks: the UserPromptSubmit
 # hook seeds a row right after the first prompt (reason "in_progress",
 # summary = that prompt's own text, no LLM call), so a session that dies
@@ -182,11 +184,13 @@
 # given, always wins over detail/summary for display; when absent,
 # listings fall back to detail, then the short auto summary -- so a
 # session never needs a manual description to be meaningfully listed.
-# tool is "claude", "codex", or "gemini" (default "claude") and home is
-# the CLAUDE_CONFIG_DIR / CODEX_HOME / ~/.gemini the session lives in, so
+# tool is "claude", "codex", "gemini", or "agy" (default "claude") and home is
+# the CLAUDE_CONFIG_DIR / CODEX_HOME / ~/.gemini / ~/.gemini/antigravity-cli
+# the session lives in, so
 # sessions from different accounts and tools coexist and resume
 # correctly. Gemini has no env var to point it at a different home, so
-# there's no multi-account support for it the way Claude/Codex have.
+# there's no multi-account support for it the way Claude/Codex have (same
+# for agy).
 #
 # Candidate homes when guessing: $AFX_CONFIG_DIRS (colon-separated)
 # else every existing ~/.claude*; $AFX_CODEX_HOMES else $CODEX_HOME
@@ -313,7 +317,7 @@ _afx_account () {
   # Short display name for a home dir: ~/.claude-work → work, ~/.codex → default.
   local b; b="$(basename "$1")"
   case "$b" in
-    .claude|.codex|.gemini) echo default ;;
+    .claude|.codex|.gemini|antigravity-cli) echo default ;;
     .claude-*) echo "${b#.claude-}" ;;
     .codex-*) echo "${b#.codex-}" ;;
     *) echo "$b" ;;
@@ -723,6 +727,16 @@ afx_go () {
       return 1
     fi
     CODEX_HOME="$home" codex resume "$sid"
+  elif [ "$tool" = agy ]; then
+    # Antigravity resumes by conversation id (verified against agy 1.5.29).
+    # Its transcript lives at <home>/brain/<sid>/..., which doubles as the
+    # "does this session still exist" check.
+    home="${home:-$HOME/.gemini/antigravity-cli}"
+    if [ ! -f "$home/brain/$sid/.system_generated/logs/transcript_full.jsonl" ]; then
+      echo "afx go: agy conversation $sid no longer exists in $home — you're in $dir" >&2
+      return 1
+    fi
+    agy --conversation "$sid"
   elif [ "$tool" = gemini ]; then
     # Gemini has no formula to derive a session's transcript path from its
     # id and home the way Claude/Codex do -- afx-gemini-sessionend stores
@@ -851,7 +865,7 @@ afx_list () {
   # AGENT is only worth a column/line when the listed sessions actually mix
   # tools; with everything on claude (the common case) it's a no-op value.
   local show_tool=0
-  [ -n "$rows" ] && [ "$(jq -sc 'any(.[]; .tool == "codex")' <<<"$rows")" = true ] && show_tool=1
+  [ -n "$rows" ] && [ "$(jq -sc 'any(.[]; (.tool // "claude") != "claude")' <<<"$rows")" = true ] && show_tool=1
   # Same no-op-value reasoning for ACCOUNT: only worth a column when the
   # listed sessions actually span more than one home dir. _afx_account's
   # mapping isn't expressible in jq, so resolve each row's effective home
@@ -890,7 +904,7 @@ afx_list () {
         first=0
         printf '%ssession %s%s\n' "$c_hash" "$sid" "$c_reset"
         [ "$starred" = true ] && printf 'Starred: %syes%s\n' "$c_mark" "$c_reset"
-        [ "$tool" = codex ] && printf 'Tool:    %s%s%s\n' "$c_dim" "$tool" "$c_reset"
+        [ "$tool" != claude ] && printf 'Tool:    %s%s%s\n' "$c_dim" "$tool" "$c_reset"
         [ "$reason" = in_progress ] && printf 'Status:  %sin progress%s\n' "$c_warn" "$c_reset"
         printf 'Account: %s\n' "$(_afx_account "$home")"
         printf 'Dir:     %s\n' "$dir"
@@ -1334,6 +1348,7 @@ afx_rm () {
       claude) transcript_file="$(_afx_proj_dir "$home" "$dir")/$sid.jsonl" ;;
       codex) transcript_file="$(find "$home/sessions" -name "*$sid.jsonl" 2>/dev/null | head -1)" ;;
       gemini) transcript_file="$(jq -r '.transcript // empty' <<<"$line")" ;;
+      agy) transcript_file="$home/brain/$sid/.system_generated/logs/transcript_full.jsonl" ;;
     esac
   fi
 
@@ -1361,7 +1376,13 @@ afx_rm () {
     && command mv -f "$SESSIONS_FILE.tmp" "$SESSIONS_FILE"
   _afx_unlock "$SESSIONS_FILE"
   if [ -n "$transcript_file" ] && [ -f "$transcript_file" ]; then
-    rm -f "$transcript_file"
+    if [ "$tool" = agy ]; then
+      # agy keeps the conversation in a db plus a brain/ dir; only its own
+      # `conversations clean` removes all of it.
+      AFX_IN_HOOK=1 agy conversations clean --yes "$sid" >/dev/null 2>&1 || rm -f "$transcript_file"
+    else
+      rm -f "$transcript_file"
+    fi
     echo "deleted ${sid:0:$hash_len} (was: \"$desc\") and its transcript file"
   else
     echo "deleted ${sid:0:$hash_len} (was: \"$desc\")"
@@ -3393,7 +3414,7 @@ afx_brief () {
 
 afx_help () {
   cat <<'EOF'
-afx — a CLI for coding-agent sessions (Claude Code, Codex, and Gemini CLI), and the
+afx — a CLI for coding-agent sessions (Claude Code, Codex, Gemini CLI, and Antigravity), and the
 client for artifax.dev.
 
   afx star [hash] [note...]   star/un-star the current (or given) session

@@ -5,7 +5,7 @@
 [![Requires: jq](https://img.shields.io/badge/requires-jq-orange.svg)](#install)
 
 artifax.dev's CLI: bashmarks-style bookmarks for coding-agent sessions
-(Claude Code, Codex CLI, and Gemini CLI) — save a mark, later jump back with one
+(Claude Code, Codex CLI, Gemini CLI, and Antigravity CLI) — save a mark, later jump back with one
 command that cd's into the directory *and* resumes the exact session —
 plus the client for pushing/pulling sessions to and from artifax.dev.
 
@@ -37,7 +37,7 @@ interactive" guard).
 (`~/.afx/sessions.jsonl`) only fills in once you also register the
 SessionEnd/UserPromptSubmit hooks for whichever coding agent(s) you use —
 run `make install-claude-hook` for Claude Code, `install-codex-hook` for
-Codex, `install-gemini-hook` for Gemini CLI, or `make install-hooks` for
+Codex, `install-gemini-hook` for Gemini CLI, `install-agy-hook` for Antigravity CLI (`agy`), or `make install-hooks` for
 all three at once; see "Session journal" below for what each one does.
 `make install` prints this same reminder when it finishes.
 
@@ -418,6 +418,37 @@ Gemini also has no `run_in_background`-style tool flag, so — same as
 Codex — `afx jobs` doesn't cover it, and there's no per-account home
 override to support multiple Gemini accounts the way `CLAUDE_CONFIG_DIR`/
 `CODEX_HOME` do.
+
+### Antigravity (`agy`)
+
+`make install-agy-hook` registers an `afx` entry in
+`~/.gemini/config/hooks.json` (backed up to `.bak` first; other named hooks
+in the file are left alone). `make uninstall-agy-hook` removes it. agy hooks
+are a different system from Gemini CLI's `settings.json` hooks, and agy has
+neither `SessionEnd` nor `UserPromptSubmit`, so:
+
+- `PreInvocation` seeds the row after the first prompt (reason
+  `in_progress`). It fires before *every* model call, so the hook acts only
+  when `invocationNum` is 0 and no row exists yet.
+- `Stop` (the end of each turn) writes the real row, and rewrites it after
+  every turn. The LLM recap is debounced: it runs after the first turn and
+  then on every 5th prompt, not every turn. A session that dies mid-turn
+  keeps its `in_progress` row.
+
+Hooks run synchronously on agy's critical path, so both have short timeouts
+and always print `{}` (agy parses hook output as strict protojson).
+Subagent conversations (`rootConversationId` differing from
+`conversationId`) are skipped.
+
+Unlike Gemini CLI, agy's transcript path is a pure function of home and
+conversation id (`<home>/brain/<id>/.system_generated/logs/
+transcript_full.jsonl`, where home is `~/.gemini/antigravity-cli`), so rows
+store no `transcript` field. `afx go` resumes with `agy --conversation
+<id>`, and `afx rm -D` deletes through `agy conversations clean`. The async
+recap uses `agy -p ... --output-format json` and deletes its own throwaway
+conversation afterwards. As with Gemini, there's no plain-shell `afx star`
+fallback, no `afx jobs`, no multi-account support, and `afx port`/
+`afx export`/`afx push` don't read agy transcripts yet.
 
 ## Campaigns: where everything stands (`afx brief`)
 

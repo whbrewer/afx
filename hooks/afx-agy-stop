@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# afx Stop hook for Antigravity CLI (agy) -- see README's "Session journal"
+# section. Mirrors afx-gemini-sessionend, with these agy-specific points
+# (verified against agy 1.5.29's real hook payloads and transcripts):
+#   - agy has no SessionEnd event. Stop ("the execution loop terminated",
+#     i.e. the end of every turn) is the closest thing, so this rewrites
+#     the row after EVERY turn rather than once at exit. The row is cheap
+#     to rewrite; the LLM recap is debounced (see bottom).
+#   - hook payloads are camelCase protojson: conversationId, cwd,
+#     transcriptPath, artifactDirectoryPath. There is no `reason`; the
+#     row's reason is "stop" (turn finished). A crash mid-turn leaves the
+#     "in_progress" row afx-agy-preinvocation wrote.
+#   - transcriptPath is <home>/brain/<sid>/.system_generated/logs/
+#     transcript_full.jsonl, so home is derived by stripping /brain/...
+#     (home is ~/.gemini/antigravity-cli for the CLI). The path is a pure
+#     function of home and sid, so no transcript field is stored on the
+#     row; afx go resumes with `agy --conversation <sid>`.
+#   - transcript lines are {type:"USER_INPUT", content:"<USER_REQUEST>\n
+#     text\n</USER_REQUEST>\n<ADDITIONAL_METADATA>..."} and
+#     {type:"PLANNER_RESPONSE", content:"..."} (content is absent on
+#     tool-call-only steps).
+#   - subagent conversations carry rootConversationId != conversationId;
+#     they are skipped so only the user's own conversation is journaled.
+# Hook stdout is parsed as strict protojson, so {} is always printed.
+
+if [ -n "$AFX_IN_HOOK" ]; then echo '{}'; exit 0; fi
+
+. "$(dirname "$(readlink -f "$0")")/afx.sh" 2>/dev/null
+_afx_migrate 2>/dev/null
+
+IN="$(cat)"
+sid="$(jq -r '.conversationId // empty' <<<"$IN")"
+root="$(jq -r '.rootConversationId // empty' <<<"$IN")"
+tp="$(jq -r '.transcriptPath // empty' <<<"$IN")"
+cwd="$(jq -r '.cwd // empty' <<<"$IN")"
+reason="stop"
+if [ -z "$sid" ] || [ ! -f "$tp" ]; then echo '{}'; exit 0; fi
+if [ -n "$root" ] && [ "$root" != "$sid" ]; then echo '{}'; exit 0; fi
+home="${tp%/brain/*}"
+sessions="${AFX_SESSIONS:-$HOME/.afx/sessions.jsonl}"
+
+user_and_model_text () {
+  jq -r 'select(.type == "USER_INPUT" or .type == "PLANNER_RESPONSE")
+         | (if .type == "USER_INPUT"
+            then ((.content // "")
+                  | sub("(?s)^\\s*<USER_REQUEST>\\s*"; "")
+                  | sub("(?s)\\s*</USER_REQUEST>.*$"; ""))
+            else (.content // "")
+            end)' \
+      "$tp" 2>/dev/null \
+    | sed 's/^[[:space:]]*//' | grep -v -e '^<' -e '^$'
+}
+
+prompt_count () {
+  jq -s '[.[] | select(.type == "USER_INPUT")] | length' "$tp" 2>/dev/null
+}
+
+# Replaces any existing row for this session id (flock'd), preserving
+# starred/name/note/tool/detail -- a session `afx star`'d mid-conversation
+# must not lose its mark when a later turn's row write comes in.
+write_row () {
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 5 200 || true
+    fi
+    local old starred name note tool detail
+    old="$([ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id == $s)' "$sessions" | tail -1)"
+    starred="$(jq -r '.starred // false' <<<"${old:-null}" 2>/dev/null)"
+    name="$(jq -r '.name // empty' <<<"${old:-null}" 2>/dev/null)"
+    note="$(jq -r '.note // empty' <<<"${old:-null}" 2>/dev/null)"
+    tool="$(jq -r '.tool // "agy"' <<<"${old:-null}" 2>/dev/null)"
+    detail="$(jq -r '.detail // empty' <<<"${old:-null}" 2>/dev/null)"
+    {
+      [ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id != $s)' "$sessions"
+      jq -nc --arg date "$(date '+%F %H:%M')" --arg sid "$sid" --arg dir "$cwd" \
+        --arg home "$home" --arg tool "$tool" --arg reason "$reason" --arg summary "$1" \
+        --arg detail "$detail" --argjson prompts "$(prompt_count)" \
+        --argjson starred "${starred:-false}" --arg name "$name" --arg note "$note" \
+        '{date: $date, session_id: $sid, dir: $dir, home: $home, tool: $tool,
+          reason: $reason, summary: $summary,
+          detail: (if $detail == "" then null else $detail end),
+          prompts: $prompts,
+          starred: $starred,
+          name: (if $name == "" then null else $name end),
+          note: (if $note == "" then null else $note end)}'
+    } > "$sessions.tmp" && mv "$sessions.tmp" "$sessions"
+  ) 200>"$sessions.lock" 2>/dev/null
+}
+
+# Stop fires every turn, so the LLM recap is debounced: run it after the
+# first turn (no detail yet) and then every 5th prompt, not on every turn.
+had_detail="$([ -f "$sessions" ] && jq -r --arg s "$sid" 'select(.session_id == $s) | .detail // empty' "$sessions" | tail -1)"
+first="$(user_and_model_text | head -1 | tr '\t' ' ' | cut -c1-100)"
+write_row "${first:--}"
+n="$(prompt_count)"
+
+if [ "${AFX_AUTOSUMMARY:-llm}" = llm ] && command -v agy >/dev/null 2>&1 \
+   && { [ -z "$had_detail" ] || [ $(( ${n:-0} % 5 )) -eq 0 ]; }; then
+  excerpt="$(user_and_model_text | tail -40 | cut -c1-2000 | tr '\n' ' ')"
+
+  if [ -n "$excerpt" ]; then
+    helper="$(dirname "$(readlink -f "$0")")/afx-agy-summarize-async"
+    if [ -x "$helper" ]; then
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "$helper" "$sid" "$sessions" "$cwd" "$home" "$reason" \
+          <<<"$excerpt" >/dev/null 2>&1 &
+        disown
+      else
+        nohup "$helper" "$sid" "$sessions" "$cwd" "$home" "$reason" \
+          <<<"$excerpt" >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+fi
+
+echo '{}'

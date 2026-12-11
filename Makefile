@@ -42,7 +42,8 @@ install:
 	@echo '  make install-claude-hook   # Claude Code'
 	@echo '  make install-codex-hook    # Codex'
 	@echo '  make install-gemini-hook   # Gemini CLI'
-	@echo '  make install-hooks         # all three'
+	@echo '  make install-agy-hook      # Antigravity CLI (agy)'
+	@echo '  make install-hooks         # all four'
 	@echo ''
 	@echo 'Optional: `afx env` maps repos to Python environments per machine.'
 	@echo 'To make Claude Code use the mapped interpreter instead of bare'
@@ -171,10 +172,35 @@ uninstall-gemini-hook:
 	  $$s.bak > $$s.new && mv $$s.new $$s && echo "gemini hooks removed from $$s"
 	rm -f $(BINDIR)/afx-gemini-sessionend $(BINDIR)/afx-gemini-summarize-async $(BINDIR)/afx-gemini-beforeagent
 
+# Antigravity CLI (agy). Hooks live in a hooks.json (not settings.json)
+# whose top-level keys are named hooks; the global one is
+# ~/.gemini/config/hooks.json. afx owns just the "afx" entry, so anything
+# else in the file is preserved (backed up to .bak first). agy has no
+# SessionEnd/UserPromptSubmit: PreInvocation (fires before every model call;
+# the hook only acts on the first of a turn) seeds the row, and Stop (end of
+# each turn) keeps it current -- see README's "Session journal" section.
+# Handlers run synchronously on agy's critical path, hence the short timeouts.
+install-agy-hook:
+	install -m 755 hooks/afx-agy-stop $(BINDIR)/afx-agy-stop
+	install -m 755 hooks/afx-agy-summarize-async $(BINDIR)/afx-agy-summarize-async
+	install -m 755 hooks/afx-agy-preinvocation $(BINDIR)/afx-agy-preinvocation
+	@d=$(HOME)/.gemini/config; \
+	h=$$d/hooks.json; [ -d $$d ] || mkdir -p $$d; [ -f $$h ] || echo '{}' > $$h; \
+	cp $$h $$h.bak; \
+	jq --arg cmd "$(BINDIR)/afx-agy-stop" --arg cmd2 "$(BINDIR)/afx-agy-preinvocation" \
+	   '.afx = {"PreInvocation": [{"type": "command", "command": $$cmd2, "timeout": 5}], "Stop": [{"type": "command", "command": $$cmd, "timeout": 10}]}' \
+	  $$h.bak > $$h.new && mv $$h.new $$h && echo "agy hooks registered in $$h"
+
+uninstall-agy-hook:
+	@h=$(HOME)/.gemini/config/hooks.json; [ -f $$h ] || exit 0; \
+	cp $$h $$h.bak; \
+	jq 'del(.afx)' $$h.bak > $$h.new && mv $$h.new $$h && echo "agy hooks removed from $$h"
+	rm -f $(BINDIR)/afx-agy-stop $(BINDIR)/afx-agy-summarize-async $(BINDIR)/afx-agy-preinvocation
+
 # Convenience wrappers for anyone running more than one coding agent --
-# register (or remove) all three tools' hooks in one shot.
-install-hooks: install-claude-hook install-codex-hook install-gemini-hook
+# register (or remove) all four tools' hooks in one shot.
+install-hooks: install-claude-hook install-codex-hook install-gemini-hook install-agy-hook
 
-uninstall-hooks: uninstall-env-hook uninstall-claude-hook uninstall-codex-hook uninstall-gemini-hook
+uninstall-hooks: uninstall-env-hook uninstall-claude-hook uninstall-codex-hook uninstall-gemini-hook uninstall-agy-hook
 
-.PHONY: install uninstall install-env-hook uninstall-env-hook install-claude-hook uninstall-claude-hook install-codex-hook uninstall-codex-hook install-gemini-hook uninstall-gemini-hook install-hooks uninstall-hooks test
+.PHONY: install uninstall install-env-hook uninstall-env-hook install-claude-hook uninstall-claude-hook install-codex-hook uninstall-codex-hook install-gemini-hook uninstall-gemini-hook install-agy-hook uninstall-agy-hook install-hooks uninstall-hooks test

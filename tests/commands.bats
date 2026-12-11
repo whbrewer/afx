@@ -206,6 +206,30 @@ STUB
   [[ "$output" == *"PWD=$dir"* ]]
 }
 
+@test "afx_go: fails clearly when an agy conversation's transcript is missing" {
+  local dir="$HOME/proj"; mkdir -p "$dir"
+  _write_row "abc123def456" "$dir" "$HOME/.gemini/antigravity-cli" agy false "" "did stuff"
+  run afx_go abc123
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"agy conversation abc123def456 no longer exists"* ]]
+}
+
+@test "afx_go: resumes an agy session via agy --conversation from its dir" {
+  local dir="$HOME/proj"; mkdir -p "$dir"
+  local home="$HOME/.gemini/antigravity-cli" sid="abc123def456"
+  mkdir -p "$home/brain/$sid/.system_generated/logs"
+  : > "$home/brain/$sid/.system_generated/logs/transcript_full.jsonl"
+  _write_row "$sid" "$dir" "$home" agy false "" "did stuff"
+  mkdir -p "$HOME/bin"
+  printf '#!/usr/bin/env bash\necho "STUB agy $*"\necho "PWD=$PWD"\n' > "$HOME/bin/agy"
+  chmod +x "$HOME/bin/agy"
+  export PATH="$HOME/bin:$PATH"
+  run afx_go abc123
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"STUB agy --conversation $sid"* ]]
+  [[ "$output" == *"PWD=$dir"* ]]
+}
+
 @test "afx_go: resumes from the starting dir when the session cd'd elsewhere" {
   local start="$HOME/proj" end="$HOME/proj/sub"; mkdir -p "$end"
   local home="$HOME/.claude" sid="abc123def456"

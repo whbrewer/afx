@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# afx PreInvocation hook for Antigravity CLI (agy) -- see README's "Session
+# journal" section. agy has no UserPromptSubmit event; PreInvocation ("before
+# the model is called") is the equivalent, but it fires before EVERY model
+# call (once per tool round-trip too), not once per prompt, so this only
+# acts when invocationNum == 0 and no row exists yet. It seeds the row
+# (reason "in_progress", summary = the first prompt) so a session that dies
+# mid-first-turn still shows up; afx-agy-stop overwrites it at turn end.
+# (Payload fields verified against agy 1.5.29; camelCase protojson.)
+# Hook stdout is parsed as strict protojson, so {} is always printed.
+
+if [ -n "$AFX_IN_HOOK" ]; then echo '{}'; exit 0; fi
+
+. "$(dirname "$(readlink -f "$0")")/afx.sh" 2>/dev/null
+_afx_migrate 2>/dev/null
+
+IN="$(cat)"
+n="$(jq -r '.invocationNum // 0' <<<"$IN")"
+[ "$n" = 0 ] || { echo '{}'; exit 0; }
+sid="$(jq -r '.conversationId // empty' <<<"$IN")"
+root="$(jq -r '.rootConversationId // empty' <<<"$IN")"
+tp="$(jq -r '.transcriptPath // empty' <<<"$IN")"
+cwd="$(jq -r '.cwd // empty' <<<"$IN")"
+prompt="$(jq -r '.lastUserInput // empty' <<<"$IN")"
+[ -n "$sid" ] && [ -n "$tp" ] || { echo '{}'; exit 0; }
+[ -z "$root" ] || [ "$root" = "$sid" ] || { echo '{}'; exit 0; }
+home="${tp%/brain/*}"
+sessions="${AFX_SESSIONS:-$HOME/.afx/sessions.jsonl}"
+
+if [ -f "$sessions" ] && jq -e --arg s "$sid" 'select(.session_id == $s)' "$sessions" >/dev/null 2>&1; then
+  echo '{}'; exit 0
+fi
+
+summary="$(printf '%s' "$prompt" | tr '\t\n' '  ' | sed 's/^[[:space:]]*//' | cut -c1-100)"
+if [ -z "$summary" ]; then echo '{}'; exit 0; fi
+
+(
+  flock -w 5 200 || true
+  {
+    [ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id != $s)' "$sessions"
+    jq -nc --arg date "$(date '+%F %H:%M')" --arg sid "$sid" --arg dir "$cwd" \
+      --arg home "$home" --arg summary "$summary" \
+      '{date: $date, session_id: $sid, dir: $dir, home: $home, tool: "agy",
+        reason: "in_progress", summary: $summary, prompts: 1, starred: false,
+        name: null, note: null}'
+  } > "$sessions.tmp" && mv "$sessions.tmp" "$sessions"
+) 200>"$sessions.lock"
+
+echo '{}'

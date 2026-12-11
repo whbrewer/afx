@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Background helper spawned (detached) by afx-agy-stop: mirrors
+# hooks/afx-gemini-summarize-async but asks agy itself for the recap, via
+# `agy -p ... --output-format json`, which returns one JSON object with a
+# `response` field. `AFX_IN_HOOK=1` so the throwaway turn can't recurse
+# into afx-agy-preinvocation/-stop.
+#
+# agy always persists a conversation for the call; its id comes back as
+# `conversation_id`, and it is deleted again with `agy conversations clean`
+# so recaps don't pile up in agy's own conversation list.
+#
+# AFX_SUMMARY_MODEL is passed as --model only when set; otherwise this
+# uses whatever model agy is configured with (no universal cheap alias).
+# Any failure exits quietly; the heuristic summary already written by the
+# hook stands.
+
+sid="$1" sessions="$2" cwd="$3" home="$4" reason="$5"
+excerpt="$(cat)"
+
+[ -d "$cwd" ] || exit 0
+
+model_args=()
+[ -n "${AFX_SUMMARY_MODEL:-}" ] && model_args=(--model "$AFX_SUMMARY_MODEL")
+
+prompt="$(printf 'Session transcript:\n%s\n\nWrite a concise recap paragraph of this session. Describe what was done, the approach, and the outcome. Keep it to 2-4 sentences, specific and technical. Respond with only the paragraph, no preamble.\n' "$excerpt")"
+
+response="$(cd "$cwd" && AFX_IN_HOOK=1 timeout 90 agy -p "$prompt" \
+  --output-format json "${model_args[@]}" 2>/dev/null)"
+
+tmp_id="$(jq -r '.conversation_id // empty' <<<"$response" 2>/dev/null)"
+if [ -n "$tmp_id" ] && [ "$tmp_id" != "$sid" ]; then
+  AFX_IN_HOOK=1 agy conversations clean --yes "$tmp_id" >/dev/null 2>&1
+fi
+
+detail="$(jq -r '.response // empty' <<<"$response" 2>/dev/null \
+  | tr '\n' ' ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-700)"
+
+[ -n "$detail" ] || exit 0
+
+# Patch the detail into the sessions file (preserve everything else).
+update_detail () {
+  local old
+  old="$([ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id == $s)' "$sessions" | tail -1)"
+  # Row gone: almost certainly `afx rm` while the LLM call was running.
+  # Respect the deletion instead of resurrecting the row.
+  [ -n "$old" ] || exit 0
+  {
+    [ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id != $s)' "$sessions"
+    jq -c --arg d "$detail" '.detail = $d' <<<"$old"
+  } > "$sessions.tmp" && mv "$sessions.tmp" "$sessions"
+}
+
+if command -v flock >/dev/null 2>&1; then
+  ( flock -w 5 200; update_detail ) 200>"$sessions.lock" 2>/dev/null
+else
+  update_detail
+fi
