@@ -38,7 +38,7 @@ interactive" guard).
 SessionEnd/UserPromptSubmit hooks for whichever coding agent(s) you use —
 run `make install-claude-hook` for Claude Code, `install-codex-hook` for
 Codex, `install-gemini-hook` for Gemini CLI, `install-agy-hook` for Antigravity CLI (`agy`), `install-grok-hook` for Grok, or `make install-hooks` for
-all three at once; see "Session journal" below for what each one does.
+all five at once; see "Session journal" below for what each one does.
 `make install` prints this same reminder when it finishes.
 
 Requires `jq` (for first-message previews). `fzf` is optional — if
@@ -206,10 +206,10 @@ afx pull <project-id-or-hash> [session-id-prefix] [--into <dir>]
                       # already tracked locally. Only `claude_code`
                       # sessions with a resumable local session id can be
                       # pulled right now.
-afx port <hash> --to claude|codex [--dump] [--out <file>]
-                      # hand a session off to the *other* tool -- port a
-                      # Claude Code session into a fresh Codex one, or vice
-                      # versa. Not a real resume: the two tools' session
+afx port <hash> --to claude|codex|grok [--dump] [--out <file>]
+                      # hand a session off to *another* tool -- e.g. port a
+                      # Claude Code session into a fresh Codex or Grok one.
+                      # Not a real resume: the tools' session
                       # formats aren't compatible (Claude's `thinking` blocks
                       # carry an opaque `signature`, Codex's `reasoning`
                       # items carry `encrypted_content` -- neither survives
@@ -583,24 +583,24 @@ already back with Claude, so there's nothing to block).
 
 ## Multiple accounts and tools
 
-Each row records which tool it belongs to (`claude` or `codex`) and the
-home dir its session lives in (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, e.g.
+Each row records which tool it belongs to (`claude`, `codex`, `gemini`,
+`agy`, or `grok`) and the home dir its session lives in (e.g.
 `~/.claude-personal` vs `~/.claude-work`). `afx go` dispatches accordingly —
-`CLAUDE_CONFIG_DIR=... claude --resume` or `CODEX_HOME=... codex resume` —
-so sessions from every account and both tools share one file, and
-`afx list` shows an ACCOUNT column for each (plus an AGENT column, but
-only when starred sessions from both `claude` and `codex` actually
-coexist — otherwise it's dropped as a repeated no-op value).
+`claude --resume`, `codex resume`, `gemini --session-file`,
+`agy --conversation`, or `grok --resume` — so sessions from every account and
+tool share one file. `afx list` shows an ACCOUNT column only when the listed
+sessions span more than one account, and an AGENT column only when they
+aren't all Claude Code.
 
-When saving from inside a Claude Code session, the session's own id and
-config dir are used (Codex doesn't export a session id to child shells, so
+When saving from inside a Claude Code or Grok session, the session's own id
+and home dir are used (Codex doesn't export a session id to child shells, so
 there's no Codex equivalent). With `make install-codex-hook` installed,
 Codex sessions get a row written automatically as they happen — the same
 as Claude Code — so this manual guessing is only needed for a Codex
 session that ended before the hook was installed, or when running without
 the hook at all. When guessing from a plain shell, `afx star`
-searches every existing `~/.claude*` and `~/.codex*` home and takes the
+searches every existing `~/.claude*`, `~/.codex*`, and `~/.grok*` home and takes the
 newest session for the current dir, whichever tool it came from. Codex has
 no per-project session layout, so its side of the search scans recent
 rollout files for a matching `cwd`. Restrict or reorder candidates with
-`AFX_CONFIG_DIRS` / `AFX_CODEX_HOMES` (colon-separated).
+`AFX_CONFIG_DIRS` / `AFX_CODEX_HOMES` / `AFX_GROK_HOMES` (colon-separated).
