@@ -5,7 +5,7 @@
 [![Requires: jq](https://img.shields.io/badge/requires-jq-orange.svg)](#install)
 
 artifax.dev's CLI: bashmarks-style bookmarks for coding-agent sessions
-(Claude Code, Codex CLI, Gemini CLI, and Antigravity CLI) — save a mark, later jump back with one
+(Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, and Grok) — save a mark, later jump back with one
 command that cd's into the directory *and* resumes the exact session —
 plus the client for pushing/pulling sessions to and from artifax.dev.
 
@@ -37,7 +37,7 @@ interactive" guard).
 (`~/.afx/sessions.jsonl`) only fills in once you also register the
 SessionEnd/UserPromptSubmit hooks for whichever coding agent(s) you use —
 run `make install-claude-hook` for Claude Code, `install-codex-hook` for
-Codex, `install-gemini-hook` for Gemini CLI, `install-agy-hook` for Antigravity CLI (`agy`), or `make install-hooks` for
+Codex, `install-gemini-hook` for Gemini CLI, `install-agy-hook` for Antigravity CLI (`agy`), `install-grok-hook` for Grok, or `make install-hooks` for
 all three at once; see "Session journal" below for what each one does.
 `make install` prints this same reminder when it finishes.
 
@@ -449,6 +449,25 @@ recap uses `agy -p ... --output-format json` and deletes its own throwaway
 conversation afterwards. As with Gemini, there's no plain-shell `afx star`
 fallback, no `afx jobs`, no multi-account support, and `afx port`/
 `afx export`/`afx push` don't read agy transcripts yet.
+
+### Grok
+
+`make install-grok-hook` writes `hooks/afx.json` in every `~/.grok*` home,
+registering `UserPromptSubmit`, `SessionEnd`, and `PostToolUse` (background
+commands, for `afx jobs`). `make uninstall-grok-hook` removes it. Grok only
+runs your hooks in folders you have trusted.
+
+Grok also runs the hooks in `~/.claude/settings.json`. afx's Claude hooks
+exit at once under Grok, and `install-grok-hook` repairs rows they mislabeled
+before (the previous journal is kept as `sessions.jsonl.bak`).
+
+`afx go` resumes with `GROK_HOME=<home> grok --resume <id>`, and `star`,
+`find`, `rm -D`, `port` (both directions), and `export` work. They read each
+session's `chat_history.jsonl`, which Grok may rewrite when it compacts a
+long conversation. The recap runs `grok --prompt-file` at low reasoning effort
+and deletes its throwaway session; set `AFX_GROK_SUMMARY_MODEL` to choose its
+model. `AFX_GROK_HOMES` or `GROK_HOME` override which homes are searched.
+`afx push`/`cp`/`mv`/`scp`/`rsync` remain Claude Code only.
 
 ## Campaigns: where everything stands (`afx brief`)
 

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# afx PostToolUse hook for Grok ("Bash" matcher, which Grok maps to
+# run_terminal_command): records commands that went to the background, for
+# `afx jobs`. Grok has no run_in_background argument: a command started in the
+# background (block_until_ms 0) comes back as a BackgroundTaskStarted result,
+# and isBackgrounded covers ones moved there later.
+
+[ -n "$AFX_IN_HOOK" ] && exit 0
+
+IN="$(cat)"
+run_bg="$(jq -r '.isBackgrounded == true or (.toolResult.type? == "BackgroundTaskStarted")' <<<"$IN" 2>/dev/null)"
+[ "$run_bg" = true ] || exit 0
+
+sid="$(jq -r '.session_id // empty' <<<"$IN")"
+tp="$(jq -r '.transcript_path // empty' <<<"$IN")"
+cwd="$(jq -r '.cwd // empty' <<<"$IN")"
+command="$(jq -r '.tool_input.command // empty' <<<"$IN")"
+description="$(jq -r '.tool_input.description // empty' <<<"$IN")"
+task_id="$(jq -r '.toolResult.task_id // empty' <<<"$IN")"
+[ -n "$sid" ] && [ -n "$command" ] || exit 0
+home="${tp%/sessions/*}"
+
+jobs="${AFX_JOBS:-$HOME/.afx/jobs.jsonl}"
+mkdir -p "$(dirname "$jobs")" 2>/dev/null
+
+(
+  flock -w 5 200 || true
+  jq -nc --arg date "$(date '+%F %H:%M')" --arg sid "$sid" --arg dir "$cwd" \
+    --arg home "$home" --arg command "$command" --arg description "$description" \
+    --arg task_id "$task_id" \
+    '{date: $date, session_id: $sid, dir: $dir, home: $home,
+      command: $command,
+      description: (if $description == "" then null else $description end),
+      task_id: (if $task_id == "" then null else $task_id end)}' \
+    >> "$jobs"
+) 200>"$jobs.lock"

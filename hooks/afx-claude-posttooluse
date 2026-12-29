@@ -11,6 +11,8 @@
 # stdin, no transcript read.
 
 [ -n "$AFX_IN_HOOK" ] && exit 0
+# Grok also runs ~/.claude/settings.json hooks; afx-grok-* handle its sessions.
+[ -n "$GROK_HOOK_EVENT" ] && exit 0
 
 IN="$(cat)"
 run_bg="$(jq -r '.tool_input.run_in_background // false' <<<"$IN" 2>/dev/null)"

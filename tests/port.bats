@@ -82,7 +82,7 @@ _write_codex_transcript() {
 @test "afx_port: rejects an invalid --to value" {
   run afx_port abc123 --to gemini
   [ "$status" -eq 1 ]
-  [[ "$output" == *"--to must be claude or codex"* ]]
+  [[ "$output" == *"--to must be claude, codex or grok"* ]]
 }
 
 @test "afx_port: no session matching an unknown hash" {

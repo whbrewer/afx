@@ -16,6 +16,8 @@
 # never two rows for one session.
 
 [ -n "$AFX_IN_HOOK" ] && exit 0  # must not recurse into our own claude -p
+# Grok also runs ~/.claude/settings.json hooks; afx-grok-* handle its sessions.
+[ -n "$GROK_HOOK_EVENT" ] && exit 0
 
 . "$(dirname "$(readlink -f "$0")")/afx.sh" 2>/dev/null
 _afx_migrate 2>/dev/null

@@ -184,7 +184,8 @@
 # given, always wins over detail/summary for display; when absent,
 # listings fall back to detail, then the short auto summary -- so a
 # session never needs a manual description to be meaningfully listed.
-# tool is "claude", "codex", "gemini", or "agy" (default "claude") and home is
+# Grok ("grok") rows resume with `grok --resume <sid>` under GROK_HOME=home.
+# tool is "claude", "codex", "gemini", "agy", or "grok" (default "claude") and home is
 # the CLAUDE_CONFIG_DIR / CODEX_HOME / ~/.gemini / ~/.gemini/antigravity-cli
 # the session lives in, so
 # sessions from different accounts and tools coexist and resume
@@ -248,6 +249,107 @@ _afx_codex_homes () {
   fi
 }
 
+_afx_grok_homes () {
+  if [ -n "${AFX_GROK_HOMES:-}" ]; then
+    printf '%s\n' "$AFX_GROK_HOMES" | tr ':' '\n'
+  elif [ -n "${GROK_HOME:-}" ]; then
+    printf '%s\n' "$GROK_HOME"
+  else
+    local d
+    for d in "$HOME"/.grok "$HOME"/.grok-*; do
+      [ -d "$d/sessions" ] && printf '%s\n' "$d"
+    done
+  fi
+}
+
+# Grok keeps one directory per session:
+# <home>/sessions/<url-encoded cwd>/<sid>/{chat_history.jsonl,summary.json,...}
+# afx treats chat_history.jsonl as the transcript. Grok may rewrite it when it
+# compacts a long conversation, so the earliest turns can drop out of it.
+_afx_grok_transcript () {
+  # $1 home, $2 session id. Prints nothing if there's no such session.
+  find "$1/sessions" -mindepth 3 -maxdepth 3 -path "*/$2/chat_history.jsonl" -print -quit 2>/dev/null
+}
+
+_afx_is_grok () {
+  case "$1" in */sessions/*/chat_history.jsonl) return 0 ;; *) return 1 ;; esac
+}
+
+# "user<US>text" / "assistant<US>text" lines for a grok transcript ($1), one
+# per message, newlines flattened. What the user typed is wrapped in
+# <user_query>; other user-role entries are context Grok injected itself.
+_afx_grok_messages () {
+  jq -r '
+    def flat: gsub("[\n\r\t\u001f]"; " ") | sub("^ +"; "") | sub(" +$"; "");
+    def text: if (.content | type) == "string" then .content
+              else ([.content[]? | select(.type == "text") | .text] | join("\n")) end;
+    if .type == "user" and .synthetic_reason == null then
+      text | select(test("<user_query>"))
+      | sub("^.*?<user_query>"; ""; "m") | sub("</user_query>.*$"; ""; "m")
+      | "user\u001f" + flat
+    elif .type == "assistant" then
+      text | flat | select(length > 0) | "assistant\u001f" + .
+    else empty end
+  ' "$1" 2>/dev/null
+}
+
+_afx_grok_latest () {
+  # Newest grok session for cwd $2 under home $1.
+  local f
+  while IFS= read -r f; do
+    if [ "$(jq -r '.info.cwd // empty' "${f%/*}/summary.json" 2>/dev/null)" = "$2" ]; then
+      printf '%s\n' "$f"; return 0
+    fi
+  done < <(find "$1/sessions" -mindepth 3 -maxdepth 3 -name chat_history.jsonl -exec ls -t {} + 2>/dev/null | head -200)
+  return 1
+}
+
+# True when the calling shell belongs to a Grok session. Grok exports
+# GROK_SESSION_ID to its tool shells, but either agent can be launched from
+# the other and inherit its id, so with both set the nearer process wins.
+_afx_in_grok () {
+  [ -n "${GROK_SESSION_ID:-}" ] || return 1
+  [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || return 0
+  local pid="$$" comm
+  while [ "${pid:-0}" -gt 1 ]; do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null)"
+    case "${comm##*/}" in
+      grok*) return 0 ;;
+      claude*) return 1 ;;
+    esac
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+  done
+  return 1
+}
+
+# Fixes rows the Claude Code hooks wrote for Grok sessions (Grok also runs
+# ~/.claude/settings.json hooks): tool "claude", home pointing at the
+# session's updates.jsonl, summary "-". Run by make install-grok-hook.
+_afx_grok_repair () {
+  local f="${AFX_SESSIONS:-$HOME/.afx/sessions.jsonl}" bad sid home t first n fixed=0
+  [ -s "$f" ] || return 0
+  bad="$(jq -r 'select((.tool // "claude") == "claude" and ((.home // "") | test("/sessions/[^/]+/[^/]+/updates\\.jsonl$")))
+                | [.session_id, (.home | sub("/sessions/[^/]+/[^/]+/updates\\.jsonl$"; ""))] | join("\u001f")' "$f")"
+  [ -n "$bad" ] || return 0
+  command cp -f "$f" "$f.bak"
+  _afx_lock "$f"
+  while IFS=$'\x1f' read -r sid home; do
+    t="$(_afx_grok_transcript "$home" "$sid")"
+    first=""; n=0
+    if [ -n "$t" ]; then
+      first="$(_afx_first_msg "$t")"
+      n="$(_afx_grok_messages "$t" | grep -c "^user")"
+    fi
+    jq -c --arg s "$sid" --arg h "$home" --arg first "$first" --argjson n "${n:-0}" '
+      if .session_id == $s then
+        .tool = "grok" | .home = $h | .prompts = $n
+        | if $first != "" and (.summary // "-") == "-" then .summary = $first else . end
+      else . end' "$f" > "$f.tmp" && command mv -f "$f.tmp" "$f" && fixed=$((fixed + 1))
+  done <<<"$bad"
+  _afx_unlock "$f"
+  echo "afx: repaired $fixed grok session row(s) in $f (previous copy: $f.bak)"
+}
+
 _afx_proj_dir () {
   # Claude Code stores sessions under <config_dir>/projects/<munged cwd>,
   # where every non-alphanumeric character of the cwd becomes '-'.
@@ -284,6 +386,9 @@ _afx_locate_transcript () {
   if [ "$tool" = codex ]; then
     home="${home:-$HOME/.codex}"
     file="$(find "$home/sessions" -name "*$sid.jsonl" -print -quit 2>/dev/null)"
+  elif [ "$tool" = grok ]; then
+    home="${home:-$HOME/.grok}"
+    file="$(_afx_grok_transcript "$home" "$sid")"
   else
     home="${home:-$HOME/.claude}"
     file="$(_afx_proj_dir "$home" "$dir")/$sid.jsonl"
@@ -318,9 +423,10 @@ _afx_account () {
   # standard home (~/.claude, ~/.codex, ~/.gemini, ~/.gemini/antigravity-cli) → default.
   local b; b="$(basename "$1")"
   case "$b" in
-    .claude|.codex|.gemini|antigravity-cli) echo default ;;
+    .claude|.codex|.gemini|.grok|antigravity-cli) echo default ;;
     .claude-*) echo "${b#.claude-}" ;;
     .codex-*) echo "${b#.codex-}" ;;
+    .grok-*) echo "${b#.grok-}" ;;
     *) echo "$b" ;;
   esac
 }
@@ -536,7 +642,9 @@ _afx_parse_color () {
 
 _afx_first_msg () {
   # First real user message of a session file ($1), one line, trimmed.
-  if _afx_is_codex "$1"; then
+  if _afx_is_grok "$1"; then
+    _afx_grok_messages "$1" | sed -n $'s/^user\x1f//p'
+  elif _afx_is_codex "$1"; then
     # Codex wraps each turn's user text in an item_completed event whose
     # item.type is UserMessage (not a top-level payload.type == "user_message"
     # -- that shape doesn't exist in current Codex rollouts, verified against
@@ -585,7 +693,8 @@ afx_star () {
   # A hash prefix naming an existing session, given outside a session, is
   # consumed as the target; every other argument (in-session always, or
   # anything left after a hash) is note text.
-  local session_id="${CLAUDE_CODE_SESSION_ID:-}"
+  local session_id="${CLAUDE_CODE_SESSION_ID:-}" in_grok=0
+  _afx_in_grok && { session_id="$GROK_SESSION_ID"; in_grok=1; }
   local arg1="${1:-}"
   local hash_arg=""
   if [ -z "$session_id" ] && [ -n "$arg1" ] && [ -s "$SESSIONS_FILE" ] \
@@ -594,7 +703,14 @@ afx_star () {
   fi
   local note="$*"
   local sid file home tool markdir="$(pwd -P)"
-  if [ -n "$session_id" ]; then
+  if [ "$in_grok" = 1 ]; then
+    tool=grok
+    sid="$session_id"
+    home="${GROK_HOME:-$HOME/.grok}"
+    file="$(_afx_grok_transcript "$home" "$sid")"
+    [ -n "$file" ] && markdir="$(jq -r '.info.cwd // empty' "${file%/*}/summary.json" 2>/dev/null)"
+    markdir="${markdir:-$(pwd -P)}"
+  elif [ -n "$session_id" ]; then
     # Running inside a Claude Code session (e.g. via `! afx star`): no
     # guessing, no hash needed -- always this exact session.
     # (Codex exports no session id to child shells, so no codex equivalent.)
@@ -628,9 +744,16 @@ afx_star () {
     while IFS= read -r d; do
       f="$(_afx_codex_latest "$d" "$(pwd -P)")" && files+=( "$f" )
     done < <(_afx_codex_homes)
+    while IFS= read -r d; do
+      f="$(_afx_grok_latest "$d" "$(pwd -P)")" && files+=( "$f" )
+    done < <(_afx_grok_homes)
     file="$(ls -t "${files[@]}" 2>/dev/null | head -1)"
-    [ -n "$file" ] || { echo "afx star: no claude/codex sessions found for $(pwd -P)" >&2; return 1; }
-    if _afx_is_codex "$file"; then
+    [ -n "$file" ] || { echo "afx star: no claude/codex/grok sessions found for $(pwd -P)" >&2; return 1; }
+    if _afx_is_grok "$file"; then
+      tool=grok
+      home="${file%/sessions/*}"
+      sid="${file%/*}"; sid="${sid##*/}"
+    elif _afx_is_codex "$file"; then
       tool=codex
       home="${file%/sessions/*}"
       sid="$(head -1 "$file" | jq -r '.payload.id')"
@@ -728,6 +851,13 @@ afx_go () {
       return 1
     fi
     CODEX_HOME="$home" codex resume "$sid"
+  elif [ "$tool" = grok ]; then
+    home="${home:-$HOME/.grok}"
+    if [ -z "$(_afx_grok_transcript "$home" "$sid")" ]; then
+      echo "afx go: grok session $sid no longer exists in $home — you're in $dir" >&2
+      return 1
+    fi
+    GROK_HOME="$home" grok --resume "$sid"
   elif [ "$tool" = agy ]; then
     # Antigravity resumes by conversation id (verified against agy 1.5.29).
     # Its transcript lives at <home>/brain/<sid>/..., which doubles as the
@@ -1050,6 +1180,10 @@ afx_find () {
         find "$d/sessions" -name '*.jsonl' 2>/dev/null \
           | while IFS= read -r f; do printf '%s\x1f%s\x1f%s\n' "$d" codex "$f"; done
       done
+      _afx_grok_homes | while IFS= read -r d; do
+        find "$d/sessions" -mindepth 3 -maxdepth 3 -name chat_history.jsonl 2>/dev/null \
+          | while IFS= read -r f; do printf '%s\x1f%s\x1f%s\n' "$d" grok "$f"; done
+      done
     }
   )"
   [ -n "$file_index" ] || { echo "afx find: no session transcripts found" >&2; return 1; }
@@ -1072,7 +1206,18 @@ afx_find () {
   local hits
   hits="$(
     printf '%s\n' "$candidates" | while IFS=$'\x1f' read -r home tool f; do
-      if [ "$tool" = codex ]; then
+      if [ "$tool" = grok ]; then
+        # No per-message timestamps in chat_history.jsonl: every hit in a
+        # session carries the session's last-update time.
+        local sid cwd ts
+        sid="${f%/*}"; sid="${sid##*/}"
+        cwd="$(jq -r '.info.cwd // empty' "${f%/*}/summary.json" 2>/dev/null)"
+        ts="$(jq -r '.updated_at // empty' "${f%/*}/summary.json" 2>/dev/null)"
+        _afx_grok_messages "$f" | sed -n $'s/^user\x1f//p' \
+          | while IFS= read -r text; do
+              printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$ts" "$sid" "$cwd" "$home" "$tool" "$text"
+            done
+      elif [ "$tool" = codex ]; then
         local sid cwd
         sid="$(head -1 "$f" | jq -r '.payload.session_id // empty' 2>/dev/null)"
         cwd="$(head -1 "$f" | jq -r '.payload.cwd // empty' 2>/dev/null)"
@@ -1350,6 +1495,7 @@ afx_rm () {
       codex) transcript_file="$(find "$home/sessions" -name "*$sid.jsonl" 2>/dev/null | head -1)" ;;
       gemini) transcript_file="$(jq -r '.transcript // empty' <<<"$line")" ;;
       agy) transcript_file="$home/brain/$sid/.system_generated/logs/transcript_full.jsonl" ;;
+      grok) transcript_file="$(_afx_grok_transcript "$home" "$sid")" ;;
     esac
   fi
 
@@ -1381,6 +1527,11 @@ afx_rm () {
       # agy keeps the conversation in a db plus a brain/ dir; only its own
       # `conversations clean` removes all of it.
       AFX_IN_HOOK=1 agy conversations clean --yes "$sid" >/dev/null 2>&1 || rm -f "$transcript_file"
+    elif [ "$tool" = grok ]; then
+      # A grok session is a whole directory; let grok drop it from its own
+      # search index too, falling back to removing the directory.
+      AFX_IN_HOOK=1 GROK_HOME="$home" grok sessions delete "$sid" >/dev/null 2>&1
+      [ -f "$transcript_file" ] && rm -rf "${transcript_file%/*}"
     else
       rm -f "$transcript_file"
     fi
@@ -2288,8 +2439,31 @@ _afx_port_render_codex () {
   ' "$1"
 }
 
+# Same, for a grok chat_history.jsonl ($1).
+_afx_port_render_grok () {
+  jq -s -r '
+    def trunc(n): if (length > n) then (.[0:n] + "...[truncated]") else . end;
+    def text: if (.content | type) == "string" then .content
+              else ([.content[]? | select(.type == "text") | .text] | join("\n")) end;
+    ( [ .[] | select(.type=="assistant") | .tool_calls[]? | {(.id): .name} ] | add // {} ) as $tm
+    | .[]
+    | if .type=="user" and .synthetic_reason == null then
+        text | select(test("<user_query>"))
+        | sub("^.*?<user_query>\\s*"; ""; "m") | sub("\\s*</user_query>.*$"; ""; "m")
+        | "### User\n\n" + trunc(4000) + "\n"
+      elif .type=="assistant" then
+        ( text | select(length > 0) | "### Assistant\n\n" + trunc(4000) + "\n" ),
+        ( .tool_calls[]? | "**Tool call:** `" + .name + "`\n```\n" + (.arguments|tostring|trunc(1000)) + "\n```\n" )
+      elif .type=="tool_result" then
+        "**Tool result** (`" + ($tm[.tool_call_id] // "tool") + "`):\n```\n" + (text|trunc(1500)) + "\n```\n"
+      else empty end
+  ' "$1"
+}
+
 _afx_port_render () {
-  if [ "$1" = codex ]; then
+  if [ "$1" = grok ]; then
+    _afx_port_render_grok "$2"
+  elif [ "$1" = codex ]; then
     _afx_port_render_codex "$2"
   else
     _afx_port_render_claude "$2"
@@ -2309,11 +2483,11 @@ afx_port () {
     esac
   done
   case "$to" in
-    claude|codex) ;;
-    "") echo "usage: afx port <hash> --to claude|codex [--dump] [--out <file>]" >&2; return 1 ;;
-    *) echo "afx port: --to must be claude or codex (this is $to)" >&2; return 1 ;;
+    claude|codex|grok) ;;
+    "") echo "usage: afx port <hash> --to claude|codex|grok [--dump] [--out <file>]" >&2; return 1 ;;
+    *) echo "afx port: --to must be claude, codex or grok (this is $to)" >&2; return 1 ;;
   esac
-  [ -n "$hash_arg" ] || { echo "usage: afx port <hash> --to claude|codex [--dump] [--out <file>]" >&2; return 1; }
+  [ -n "$hash_arg" ] || { echo "usage: afx port <hash> --to claude|codex|grok [--dump] [--out <file>]" >&2; return 1; }
   [ -s "$SESSIONS_FILE" ] || { echo "afx port: no sessions yet" >&2; return 1; }
 
   local line; line="$(jq -c --arg h "$hash_arg" 'select(.session_id | startswith($h))' "$SESSIONS_FILE" | tail -1)"
@@ -2325,8 +2499,8 @@ afx_port () {
   tool="$(jq -r '.tool // "claude"' <<<"$line")"
 
   case "$tool" in
-    claude|codex) ;;
-    *) echo "afx port: source tool '$tool' isn't supported yet (only claude/codex transcripts can be read)" >&2; return 1 ;;
+    claude|codex|grok) ;;
+    *) echo "afx port: source tool '$tool' isn't supported yet (only claude/codex/grok transcripts can be read)" >&2; return 1 ;;
   esac
   [ "$tool" != "$to" ] || { echo "afx port: session $hash_arg is already a $tool session -- use \`afx go $hash_arg\` to resume it natively" >&2; return 1; }
 
@@ -2380,6 +2554,8 @@ EOF
   echo "afx port: handing off ${sid:0:8} ($tool) to $to in $dir" >&2
   if [ "$to" = codex ]; then
     codex "$payload"
+  elif [ "$to" = grok ]; then
+    grok "$payload"
   else
     claude "$payload"
   fi
@@ -2438,8 +2614,8 @@ afx_export () {
   home="$(jq -r '.home' <<<"$line")"
   tool="$(jq -r '.tool // "claude"' <<<"$line")"
   case "$tool" in
-    claude|codex) ;;
-    *) echo "afx export: source tool '$tool' isn't supported yet (only claude/codex transcripts can be read)" >&2; return 1 ;;
+    claude|codex|grok) ;;
+    *) echo "afx export: source tool '$tool' isn't supported yet (only claude/codex/grok transcripts can be read)" >&2; return 1 ;;
   esac
 
   local resolved file
@@ -2468,7 +2644,10 @@ afx_export () {
   # 7) -- the coding-agent tool and its own version, since that's what
   # actually produced the conversation this concept doc transcribes.
   local version gen_by gen_at
-  if [ "$tool" = codex ]; then
+  if [ "$tool" = grok ]; then
+    # chat_history.jsonl records neither the CLI version nor timestamps.
+    gen_by="grok/unknown"
+  elif [ "$tool" = codex ]; then
     version="$(head -1 "$file" | jq -r '.payload.cli_version // empty' 2>/dev/null)"
     gen_by="codex/${version:-unknown}"
   else
@@ -2476,6 +2655,7 @@ afx_export () {
     gen_by="claude-code/${version:-unknown}"
   fi
   gen_at="$(jq -r 'select(.timestamp != null) | .timestamp' "$file" 2>/dev/null | tail -1)"
+  [ "$tool" = grok ] && gen_at="$(jq -r '.updated_at // empty' "${file%/*}/summary.json" 2>/dev/null)"
   [ -n "$gen_at" ] || gen_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
   mkdir -p "$out_dir/sessions" "$out_dir/.afx" || { echo "afx export: couldn't create $out_dir" >&2; return 1; }
@@ -3053,6 +3233,7 @@ _afx_days_ago () {
 _afx_resolve_sid () {
   local SESSIONS_FILE="${AFX_SESSIONS:-$HOME/.afx/sessions.jsonl}" sid
   if [ -z "$1" ]; then
+    _afx_in_grok && { printf '%s' "$GROK_SESSION_ID"; return 0; }
     [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || return 1
     printf '%s' "$CLAUDE_CODE_SESSION_ID"
     return 0
@@ -3415,7 +3596,7 @@ afx_brief () {
 
 afx_help () {
   cat <<'EOF'
-afx — a CLI for coding-agent sessions (Claude Code, Codex, Gemini CLI, and Antigravity), and the
+afx — a CLI for coding-agent sessions (Claude Code, Codex, Gemini CLI, Antigravity, and Grok), and the
 client for artifax.dev.
 
   afx star [hash] [note...]   star/un-star the current (or given) session
@@ -3429,7 +3610,7 @@ client for artifax.dev.
   afx pull <project-id-or-hash> [opts]  pull a session back down from artifax.dev
   afx cp <hash> <dest-home>    copy a project's sessions to another local account
   afx mv <hash> <dest-home>    move (verified copy + delete source) a project's sessions
-  afx port <hash> --to <tool>  hand a session off to the other tool (claude<->codex)
+  afx port <hash> --to <tool>  hand a session off to the other tool (claude, codex, grok)
   afx scp <hash> <user@host>[:home]    migrate a project's sessions to another machine over scp
   afx rsync <hash> <user@host>[:home]  same, over rsync (incremental/resumable transfer)
   afx env <add|rm|list|which|discover>  per-machine map of Python environments (see README)

@@ -43,7 +43,8 @@ install:
 	@echo '  make install-codex-hook    # Codex'
 	@echo '  make install-gemini-hook   # Gemini CLI'
 	@echo '  make install-agy-hook      # Antigravity CLI (agy)'
-	@echo '  make install-hooks         # all four'
+	@echo '  make install-grok-hook     # Grok'
+	@echo '  make install-hooks         # all five'
 	@echo ''
 	@echo 'Optional: `afx env` maps repos to Python environments per machine.'
 	@echo 'To make Claude Code use the mapped interpreter instead of bare'
@@ -197,10 +198,38 @@ uninstall-agy-hook:
 	jq 'del(.afx)' $$h.bak > $$h.new && mv $$h.new $$h && echo "agy hooks removed from $$h"
 	rm -f $(BINDIR)/afx-agy-stop $(BINDIR)/afx-agy-summarize-async $(BINDIR)/afx-agy-preinvocation
 
+# Grok. afx owns ~/.grok*/hooks/afx.json outright, so there is nothing to
+# merge or back up. Grok also runs ~/.claude/settings.json hooks, so the
+# Claude hook scripts (if installed) are refreshed to the versions that stand
+# down under Grok, and rows they mislabeled earlier are repaired.
+install-grok-hook:
+	install -d $(BINDIR)
+	install -m 644 afx.sh $(BINDIR)/afx.sh
+	install -m 755 hooks/afx-grok-sessionend $(BINDIR)/afx-grok-sessionend
+	install -m 755 hooks/afx-grok-summarize-async $(BINDIR)/afx-grok-summarize-async
+	install -m 755 hooks/afx-grok-userpromptsubmit $(BINDIR)/afx-grok-userpromptsubmit
+	install -m 755 hooks/afx-grok-posttooluse $(BINDIR)/afx-grok-posttooluse
+	@for h in sessionend userpromptsubmit posttooluse; do \
+	  [ ! -f $(BINDIR)/afx-claude-$$h ] || install -m 755 hooks/afx-claude-$$h $(BINDIR)/afx-claude-$$h; \
+	done
+	@for d in $(HOME)/.grok $(HOME)/.grok-*; do \
+	  [ -d $$d ] || continue; \
+	  mkdir -p $$d/hooks; \
+	  jq -n --arg end "$(BINDIR)/afx-grok-sessionend" --arg prompt "$(BINDIR)/afx-grok-userpromptsubmit" \
+	     --arg post "$(BINDIR)/afx-grok-posttooluse" \
+	     '{hooks: {SessionEnd: [{hooks: [{type: "command", command: $$end}]}], UserPromptSubmit: [{hooks: [{type: "command", command: $$prompt}]}], PostToolUse: [{matcher: "Bash", hooks: [{type: "command", command: $$post}]}]}}' \
+	    > $$d/hooks/afx.json && echo "grok hooks registered in $$d/hooks/afx.json"; \
+	done
+	@bash -c '. $(BINDIR)/afx.sh && _afx_grok_repair'
+
+uninstall-grok-hook:
+	@for d in $(HOME)/.grok $(HOME)/.grok-*; do rm -f $$d/hooks/afx.json; done
+	rm -f $(BINDIR)/afx-grok-sessionend $(BINDIR)/afx-grok-summarize-async $(BINDIR)/afx-grok-userpromptsubmit $(BINDIR)/afx-grok-posttooluse
+
 # Convenience wrappers for anyone running more than one coding agent --
-# register (or remove) all four tools' hooks in one shot.
-install-hooks: install-claude-hook install-codex-hook install-gemini-hook install-agy-hook
+# register (or remove) all five tools' hooks in one shot.
+install-hooks: install-claude-hook install-codex-hook install-gemini-hook install-agy-hook install-grok-hook
 
-uninstall-hooks: uninstall-env-hook uninstall-claude-hook uninstall-codex-hook uninstall-gemini-hook uninstall-agy-hook
+uninstall-hooks: uninstall-env-hook uninstall-claude-hook uninstall-codex-hook uninstall-gemini-hook uninstall-agy-hook uninstall-grok-hook
 
-.PHONY: install uninstall install-env-hook uninstall-env-hook install-claude-hook uninstall-claude-hook install-codex-hook uninstall-codex-hook install-gemini-hook uninstall-gemini-hook install-agy-hook uninstall-agy-hook install-hooks uninstall-hooks test
+.PHONY: install uninstall install-env-hook uninstall-env-hook install-claude-hook uninstall-claude-hook install-codex-hook uninstall-codex-hook install-gemini-hook uninstall-gemini-hook install-agy-hook uninstall-agy-hook install-grok-hook uninstall-grok-hook install-hooks uninstall-hooks test

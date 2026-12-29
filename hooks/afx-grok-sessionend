@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# afx SessionEnd hook for Grok -- see README's "Session journal" section.
+# Same shape as afx-codex-sessionend: a fast heuristic row now, then a
+# detached LLM recap. Grok's transcript_path names updates.jsonl (a stream of
+# chunks); the chat_history.jsonl beside it is what gets read.
+
+[ -n "$AFX_IN_HOOK" ] && exit 0  # must not recurse into our own grok -p
+
+. "$(dirname "$(readlink -f "$0")")/afx.sh" 2>/dev/null
+_afx_migrate 2>/dev/null
+
+IN="$(cat)"
+sid="$(jq -r '.session_id // empty' <<<"$IN")"
+tp="$(jq -r '.transcript_path // empty' <<<"$IN")"
+cwd="$(jq -r '.cwd // empty' <<<"$IN")"
+reason="$(jq -r '.reason // "exit"' <<<"$IN")"
+[ -n "$sid" ] && [ -n "$tp" ] || exit 0
+[ -z "$(jq -r '.subagentType // empty' <<<"$IN")" ] || exit 0
+chat="${tp%/*}/chat_history.jsonl"
+[ -f "$chat" ] || exit 0
+home="${tp%/sessions/*}"
+sessions="${AFX_SESSIONS:-$HOME/.afx/sessions.jsonl}"
+
+prompt_count () {
+  _afx_grok_messages "$chat" | grep -c "^user"
+}
+
+# Replaces any existing row for this session id (flock'd), preserving
+# starred/name/note/tool -- a session `afx star`'d mid-conversation must
+# not lose its mark when the exit summary comes in.
+write_row () {
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 5 200 || true
+    fi
+    local old starred name note tool detail
+    old="$([ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id == $s)' "$sessions" | tail -1)"
+    starred="$(jq -r '.starred // false' <<<"${old:-null}" 2>/dev/null)"
+    name="$(jq -r '.name // empty' <<<"${old:-null}" 2>/dev/null)"
+    note="$(jq -r '.note // empty' <<<"${old:-null}" 2>/dev/null)"
+    tool="$(jq -r '.tool // "grok"' <<<"${old:-null}" 2>/dev/null)"
+    detail="$(jq -r '.detail // empty' <<<"${old:-null}" 2>/dev/null)"
+    {
+      [ -f "$sessions" ] && jq -c --arg s "$sid" 'select(.session_id != $s)' "$sessions"
+      jq -nc --arg date "$(date '+%F %H:%M')" --arg sid "$sid" --arg dir "$cwd" \
+        --arg home "$home" --arg tool "$tool" --arg reason "$reason" --arg summary "$1" \
+        --arg detail "$detail" --argjson prompts "$(prompt_count)" \
+        --argjson starred "${starred:-false}" --arg name "$name" --arg note "$note" \
+        '{date: $date, session_id: $sid, dir: $dir, home: $home, tool: $tool,
+          reason: $reason, summary: $summary,
+          detail: (if $detail == "" then null else $detail end),
+          prompts: $prompts,
+          starred: $starred,
+          name: (if $name == "" then null else $name end),
+          note: (if $note == "" then null else $note end)}'
+    } > "$sessions.tmp" && mv "$sessions.tmp" "$sessions"
+  ) 200>"$sessions.lock" 2>/dev/null
+}
+
+# A session opened and closed without a prompt isn't worth a row.
+[ "$(prompt_count)" -gt 0 ] || exit 0
+first="$(_afx_first_msg "$chat")"
+write_row "${first:--}"
+
+if [ "${AFX_AUTOSUMMARY:-llm}" = llm ] && command -v grok >/dev/null 2>&1; then
+  excerpt="$(_afx_grok_messages "$chat" | sed $'s/\x1f/: /' | tail -40 | cut -c1-2000 | tr '\n' ' ')"
+
+  if [ -n "$excerpt" ]; then
+    helper="$(dirname "$(readlink -f "$0")")/afx-grok-summarize-async"
+    if [ -x "$helper" ]; then
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "$helper" "$sid" "$sessions" "$cwd" "$home" "$reason" \
+          <<<"$excerpt" >/dev/null 2>&1 &
+        disown
+      else
+        nohup "$helper" "$sid" "$sessions" "$cwd" "$home" "$reason" \
+          <<<"$excerpt" >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+fi
